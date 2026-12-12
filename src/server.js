@@ -47,10 +47,11 @@ const DASHBOARD_HTML = `<!doctype html>
     </div>
 
     <div class="card">
-      <div class="row"><strong>Chat</strong><span class="muted">Confirmation gate active for external actions</span></div>
+      <div class="row"><strong>Chat</strong><span class="muted" id="voiceHint">Confirmation gate active for external actions</span></div>
       <div id="chat"></div>
       <form id="chatForm">
         <input id="prompt" type="text" placeholder="Ask Jarvis (e.g. system status, remember buy milk, send email to...)" autocomplete="off" />
+        <button type="button" id="micBtn" class="secondary">Mic</button>
         <button type="submit">Send</button>
       </form>
     </div>
@@ -70,14 +71,17 @@ const DASHBOARD_HTML = `<!doctype html>
     return res.json();
   }
 
+  let voiceEnabled = true;
+
   async function refresh() {
     const data = await api('/api/status');
     const bgOn = data.state.backgroundEnabled;
+    voiceEnabled = Boolean(data.state.voiceOutput);
     const pill = document.getElementById('bgPill');
     pill.textContent = bgOn ? 'Background: ON' : 'Background: OFF';
     pill.className = 'pill ' + (bgOn ? 'on' : '');
     document.getElementById('bgToggle').textContent = bgOn ? 'Switch Off Background' : 'Switch On Background';
-    document.getElementById('voiceToggle').textContent = 'Voice: ' + (data.state.voiceOutput ? 'ON' : 'OFF');
+    document.getElementById('voiceToggle').textContent = 'Voice: ' + (voiceEnabled ? 'ON' : 'OFF');
     document.getElementById('meta').textContent =
       'Ollama: ' + (data.ollama.reachable ? 'Connected (' + data.ollama.models.length + ' models)' : 'Not running (using local fallback)') +
       ' | Notes: ' + data.memory.notes.length + ' | Reminders: ' + data.memory.reminders.length;
@@ -118,6 +122,21 @@ const DASHBOARD_HTML = `<!doctype html>
     }
   }
 
+  function speakInBrowser(text) {
+    if (!voiceEnabled || !('speechSynthesis' in window) || !text) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    window.speechSynthesis.speak(utter);
+  }
+
+  async function sendChat(message) {
+    const res = await api('/api/chat', { message });
+    await refresh();
+    if (res && res.reply) {
+      speakInBrowser(res.reply);
+    }
+  }
+
   document.getElementById('bgToggle').onclick = async () => {
     const s = await api('/api/status');
     const next = !s.state.backgroundEnabled;
@@ -127,7 +146,10 @@ const DASHBOARD_HTML = `<!doctype html>
 
   document.getElementById('voiceToggle').onclick = async () => {
     const s = await api('/api/status');
-    await api('/api/voice', { enabled: !s.state.voiceOutput });
+    const next = !s.state.voiceOutput;
+    await api('/api/voice', { enabled: next });
+    voiceEnabled = next;
+    if (!next && 'speechSynthesis' in window) window.speechSynthesis.cancel();
     refresh();
   };
 
@@ -137,8 +159,42 @@ const DASHBOARD_HTML = `<!doctype html>
     const message = input.value.trim();
     if (!message) return;
     input.value = '';
-    await api('/api/chat', { message });
-    refresh();
+    await sendChat(message);
+  };
+
+  const micBtn = document.getElementById('micBtn');
+  const voiceHint = document.getElementById('voiceHint');
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  micBtn.onclick = () => {
+    if (!window.isSecureContext) {
+      voiceHint.textContent = 'Mic requires HTTPS or http://127.0.0.1:4777 (via SSH tunnel).';
+      return;
+    }
+    if (!SpeechRec) {
+      voiceHint.textContent = 'SpeechRecognition is not supported in this browser (try Chrome/Edge).';
+      return;
+    }
+    const rec = new SpeechRec();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    micBtn.textContent = 'Listening...';
+    micBtn.disabled = true;
+    rec.onresult = async (ev) => {
+      const transcript = ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
+      if (transcript) {
+        await sendChat(transcript);
+      }
+    };
+    rec.onerror = (ev) => {
+      voiceHint.textContent = 'Voice error: ' + ev.error + (ev.error === 'not-allowed' ? ' (allow mic or use 127.0.0.1:4777)' : '');
+    };
+    rec.onend = () => {
+      micBtn.textContent = 'Mic';
+      micBtn.disabled = false;
+    };
+    rec.start();
   };
 
   refresh();
