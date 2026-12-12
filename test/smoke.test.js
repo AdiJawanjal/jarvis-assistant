@@ -10,7 +10,10 @@ async function runTests() {
   const cfg = getConfig();
   assert.equal(cfg.requireConfirmation, true, 'Confirmation gate should default to true');
 
-  // 1. Test fallback assistant note & system info
+  // 1. Test natural fallback assistant replies, note & system info
+  const whoRes = await processUserMessage('what are you');
+  assert.match(whoRes.reply, /I am Jarvis/i);
+
   const noteRes = await processUserMessage('remember buy USB mic');
   assert.match(noteRes.reply, /Saved note/i);
 
@@ -44,6 +47,7 @@ async function runTests() {
   assert.equal(statusRes.status, 200);
   const statusData = await statusRes.json();
   assert.equal(statusData.state.backgroundEnabled, true);
+  assert.ok(statusData.brain && statusData.brain.label, 'Status should report active brain info');
 
   const toggleRes = await fetch(`${baseUrl}/api/background`, {
     method: 'POST',

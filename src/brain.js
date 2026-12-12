@@ -3,7 +3,8 @@ import { appendHistory, getMemory } from './memory.js';
 import { resolvePendingAction, runTool, TOOL_DEFINITIONS } from './tools.js';
 
 const SYSTEM_PROMPT = [
-  'You are Jarvis, a concise, safety-conscious local desktop assistant.',
+  'You are Jarvis, a concise, helpful AI assistant.',
+  'Reply naturally and directly in 1-3 short sentences suited for voice conversation.',
   'Use tools when asked to save notes, list notes, set reminders, inspect system info, or send emails.',
   'Never invent external actions you did not perform.'
 ].join(' ');
@@ -21,6 +22,21 @@ export async function checkOllamaHealth() {
   } catch {
     return { reachable: false, models: [] };
   }
+}
+
+export async function getActiveBrainInfo() {
+  const cfg = getConfig();
+  if (cfg.geminiApiKey) {
+    return { provider: 'gemini', label: `Gemini (${cfg.geminiModel})` };
+  }
+  if (cfg.openaiApiKey) {
+    return { provider: 'openai', label: `OpenAI (${cfg.openaiModel})` };
+  }
+  const ollama = await checkOllamaHealth();
+  if (ollama.reachable) {
+    return { provider: 'ollama', label: `Ollama (${cfg.ollamaModel})`, ollama };
+  }
+  return { provider: 'offline', label: 'Offline command mode (add GEMINI_API_KEY in .env for full AI)' };
 }
 
 async function runRuleFallback(input) {
@@ -58,13 +74,117 @@ async function runRuleFallback(input) {
     return info.message;
   }
   if (/\b(time|date)\b/.test(lower)) {
-    return `Current local time is ${new Date().toLocaleString()}.`;
+    return `It is ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`;
+  }
+  if (/\b(who are you|what are you|your name)\b/.test(lower)) {
+    return 'I am Jarvis, your personal AI assistant.';
+  }
+  if (/\bhow are you\b/.test(lower)) {
+    return 'Running smoothly and ready to help. What do you need?';
+  }
+  if (/\bwhy\b.*\b(reply|respond|fallback|like this)\b/.test(lower)) {
+    return 'I am in offline command mode right now because no AI API key is connected yet. Add a Gemini API key in .env for full natural conversation.';
+  }
+  if (/\b(thank you|thanks)\b/.test(lower)) {
+    return 'You are welcome. Just say the word when you need anything else.';
   }
   if (/^(hi|hello|hey|jarvis)\b/.test(lower)) {
-    return 'Online and ready. Local fallback engine is active (connect Ollama for full LLM replies). Ask for system status, notes, reminders, or say "send email to user@example.com subject Hello body Test".';
+    return 'Hello! I am listening and ready. How can I help?';
   }
 
-  return `Local fallback received: "${text}". Try "system status", "remember <note>", "remind me in 10s <text>", or install Ollama with model "${getConfig().ollamaModel}" for full conversational AI.`;
+  return 'I am in offline command mode, so I can check system status, save notes, set reminders, or draft emails. Add a Gemini API key in .env for full AI conversation.';
+}
+
+async function queryGemini(input) {
+  const cfg = getConfig();
+  const mem = getMemory();
+  const recent = mem.history.slice(-10).map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }]
+  }));
+  const contents = [...recent, { role: 'user', parts: [{ text: input }] }];
+  const functionDeclarations = TOOL_DEFINITIONS.map((t) => ({
+    name: t.function.name,
+    description: t.function.description,
+    parameters: t.function.parameters
+  }));
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents,
+      tools: [{ functionDeclarations }]
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`Gemini ${res.status}: ${errBody.slice(0, 160)}`);
+  }
+
+  const data = await res.json();
+  const parts = data.candidates?.[0]?.content?.parts || [];
+  const toolParts = parts.filter((p) => p.functionCall);
+
+  if (toolParts.length > 0) {
+    const results = [];
+    for (const part of toolParts) {
+      const out = await runTool(part.functionCall.name, part.functionCall.args || {});
+      results.push(out.message);
+    }
+    return results.join('\n');
+  }
+
+  const text = parts.map((p) => p.text || '').join('').trim();
+  return text || 'Done.';
+}
+
+async function queryOpenAI(input) {
+  const cfg = getConfig();
+  const mem = getMemory();
+  const recent = mem.history.slice(-10).map((m) => ({ role: m.role, content: m.content }));
+  const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...recent, { role: 'user', content: input }];
+
+  const res = await fetch(`${cfg.openaiBaseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.openaiApiKey}`
+    },
+    body: JSON.stringify({
+      model: cfg.openaiModel,
+      messages,
+      tools: TOOL_DEFINITIONS
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+
+  if (!res.ok) {
+    throw new Error(`OpenAI returned ${res.status}`);
+  }
+  const data = await res.json();
+  const msg = data.choices?.[0]?.message || {};
+
+  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+    const results = [];
+    for (const call of msg.tool_calls) {
+      let args = {};
+      try {
+        args = JSON.parse(call.function?.arguments || '{}');
+      } catch {
+        args = {};
+      }
+      const out = await runTool(call.function?.name, args);
+      results.push(out.message);
+    }
+    return results.join('\n');
+  }
+
+  return msg.content || 'Done.';
 }
 
 async function queryOllama(input) {
@@ -125,19 +245,36 @@ export async function processUserMessage(input) {
     return { reply: out.message, engine: 'safety-gate' };
   }
 
-  const health = await checkOllamaHealth();
+  const cfg = getConfig();
   let reply;
-  let engine = 'local-fallback';
+  let engine = 'offline-command';
 
-  if (health.reachable) {
+  if (cfg.geminiApiKey) {
     try {
-      reply = await queryOllama(trimmed);
-      engine = `ollama:${getConfig().ollamaModel}`;
-    } catch {
-      reply = await runRuleFallback(trimmed);
+      reply = await queryGemini(trimmed);
+      engine = `gemini:${cfg.geminiModel}`;
+    } catch (err) {
+      reply = `Gemini request failed (${err.message}).`;
+    }
+  } else if (cfg.openaiApiKey) {
+    try {
+      reply = await queryOpenAI(trimmed);
+      engine = `openai:${cfg.openaiModel}`;
+    } catch (err) {
+      reply = `OpenAI request failed (${err.message}).`;
     }
   } else {
-    reply = await runRuleFallback(trimmed);
+    const health = await checkOllamaHealth();
+    if (health.reachable) {
+      try {
+        reply = await queryOllama(trimmed);
+        engine = `ollama:${cfg.ollamaModel}`;
+      } catch {
+        reply = await runRuleFallback(trimmed);
+      }
+    } else {
+      reply = await runRuleFallback(trimmed);
+    }
   }
 
   appendHistory('assistant', reply);

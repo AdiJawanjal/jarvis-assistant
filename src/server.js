@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { getConfig } from './config.js';
 import { getMemory, getState, updateState } from './memory.js';
-import { checkOllamaHealth, processUserMessage } from './brain.js';
+import { getActiveBrainInfo, processUserMessage } from './brain.js';
 import { resolvePendingAction } from './tools.js';
 import { speakText } from './speech.js';
 
@@ -21,7 +21,7 @@ const DASHBOARD_HTML = `<!doctype html>
     .pill.on { background: rgba(34,197,94,.2); color: var(--ok); }
     button { background: var(--accent); color: #06131f; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
     button.secondary { background: #1e293b; color: var(--text); }
-    button.danger { background: #ef4444; color: #fff; }
+    button.active { background: var(--ok); color: #04130a; }
     #chat { height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
     .msg { padding: 10px 12px; border-radius: 8px; max-width: 85%; white-space: pre-wrap; font-size: 14px; }
     .msg.user { align-self: flex-end; background: #1d4ed8; }
@@ -51,7 +51,7 @@ const DASHBOARD_HTML = `<!doctype html>
       <div id="chat"></div>
       <form id="chatForm">
         <input id="prompt" type="text" placeholder="Ask Jarvis (e.g. system status, remember buy milk, send email to...)" autocomplete="off" />
-        <button type="button" id="micBtn" class="secondary">Mic</button>
+        <button type="button" id="micBtn" class="secondary">Hands-Free: OFF</button>
         <button type="submit">Send</button>
       </form>
     </div>
@@ -83,7 +83,7 @@ const DASHBOARD_HTML = `<!doctype html>
     document.getElementById('bgToggle').textContent = bgOn ? 'Switch Off Background' : 'Switch On Background';
     document.getElementById('voiceToggle').textContent = 'Voice: ' + (voiceEnabled ? 'ON' : 'OFF');
     document.getElementById('meta').textContent =
-      'Ollama: ' + (data.ollama.reachable ? 'Connected (' + data.ollama.models.length + ' models)' : 'Not running (using local fallback)') +
+      'Brain: ' + (data.brain ? data.brain.label : 'Offline') +
       ' | Notes: ' + data.memory.notes.length + ' | Reminders: ' + data.memory.reminders.length;
 
     const chat = document.getElementById('chat');
@@ -122,18 +122,120 @@ const DASHBOARD_HTML = `<!doctype html>
     }
   }
 
-  function speakInBrowser(text) {
-    if (!voiceEnabled || !('speechSynthesis' in window) || !text) return;
+  let handsFree = false;
+  let activeRec = null;
+  let isSpeaking = false;
+  let isSending = false;
+  let listenTimer = null;
+
+  const micBtn = document.getElementById('micBtn');
+  const voiceHint = document.getElementById('voiceHint');
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  function updateMicUi() {
+    micBtn.textContent = handsFree ? 'Hands-Free: ON' : 'Hands-Free: OFF';
+    micBtn.className = handsFree ? 'active' : 'secondary';
+  }
+
+  function scheduleListen(delayMs = 250) {
+    if (listenTimer) clearTimeout(listenTimer);
+    if (!handsFree || isSpeaking || isSending) return;
+    listenTimer = setTimeout(() => {
+      startListening();
+    }, delayMs);
+  }
+
+  function speakInBrowser(text, onDone) {
+    if (!voiceEnabled || !('speechSynthesis' in window) || !text) {
+      if (onDone) onDone();
+      return;
+    }
+    isSpeaking = true;
+    if (activeRec) {
+      try { activeRec.abort(); } catch {}
+    }
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
+    const finish = () => {
+      isSpeaking = false;
+      if (onDone) onDone();
+    };
+    utter.onend = finish;
+    utter.onerror = finish;
     window.speechSynthesis.speak(utter);
   }
 
   async function sendChat(message) {
-    const res = await api('/api/chat', { message });
-    await refresh();
-    if (res && res.reply) {
-      speakInBrowser(res.reply);
+    isSending = true;
+    try {
+      const res = await api('/api/chat', { message });
+      await refresh();
+      isSending = false;
+      if (res && res.reply) {
+        speakInBrowser(res.reply, () => scheduleListen(250));
+      } else {
+        scheduleListen(250);
+      }
+    } catch {
+      isSending = false;
+      scheduleListen(400);
+    }
+  }
+
+  function startListening() {
+    if (!handsFree || isSpeaking || isSending || activeRec) return;
+    if (!window.isSecureContext) {
+      handsFree = false;
+      updateMicUi();
+      voiceHint.textContent = 'Mic requires HTTPS or http://127.0.0.1:4777 (via SSH tunnel).';
+      return;
+    }
+    if (!SpeechRec) {
+      handsFree = false;
+      updateMicUi();
+      voiceHint.textContent = 'SpeechRecognition is not supported in this browser (try Chrome/Edge).';
+      return;
+    }
+
+    const rec = new SpeechRec();
+    activeRec = rec;
+    rec.lang = 'en-US';
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    voiceHint.textContent = 'Listening hands-free... speak anytime.';
+
+    rec.onresult = async (ev) => {
+      const transcript = ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript.trim() : '';
+      if (transcript) {
+        voiceHint.textContent = 'Heard: "' + transcript + '"';
+        await sendChat(transcript);
+      }
+    };
+
+    rec.onerror = (ev) => {
+      if (ev.error === 'no-speech' || ev.error === 'aborted') return;
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed' || ev.error === 'audio-capture') {
+        handsFree = false;
+        updateMicUi();
+      }
+      voiceHint.textContent = 'Voice error: ' + ev.error;
+    };
+
+    rec.onend = () => {
+      activeRec = null;
+      if (handsFree && !isSpeaking && !isSending) {
+        scheduleListen(250);
+      } else if (!handsFree) {
+        voiceHint.textContent = 'Confirmation gate active for external actions';
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      activeRec = null;
+      scheduleListen(400);
     }
   }
 
@@ -149,7 +251,11 @@ const DASHBOARD_HTML = `<!doctype html>
     const next = !s.state.voiceOutput;
     await api('/api/voice', { enabled: next });
     voiceEnabled = next;
-    if (!next && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    if (!next && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      isSpeaking = false;
+      scheduleListen(200);
+    }
     refresh();
   };
 
@@ -162,39 +268,18 @@ const DASHBOARD_HTML = `<!doctype html>
     await sendChat(message);
   };
 
-  const micBtn = document.getElementById('micBtn');
-  const voiceHint = document.getElementById('voiceHint');
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-
   micBtn.onclick = () => {
-    if (!window.isSecureContext) {
-      voiceHint.textContent = 'Mic requires HTTPS or http://127.0.0.1:4777 (via SSH tunnel).';
-      return;
-    }
-    if (!SpeechRec) {
-      voiceHint.textContent = 'SpeechRecognition is not supported in this browser (try Chrome/Edge).';
-      return;
-    }
-    const rec = new SpeechRec();
-    rec.lang = 'en-US';
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
-    micBtn.textContent = 'Listening...';
-    micBtn.disabled = true;
-    rec.onresult = async (ev) => {
-      const transcript = ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
-      if (transcript) {
-        await sendChat(transcript);
+    handsFree = !handsFree;
+    updateMicUi();
+    if (handsFree) {
+      startListening();
+    } else {
+      if (listenTimer) clearTimeout(listenTimer);
+      if (activeRec) {
+        try { activeRec.abort(); } catch {}
       }
-    };
-    rec.onerror = (ev) => {
-      voiceHint.textContent = 'Voice error: ' + ev.error + (ev.error === 'not-allowed' ? ' (allow mic or use 127.0.0.1:4777)' : '');
-    };
-    rec.onend = () => {
-      micBtn.textContent = 'Mic';
-      micBtn.disabled = false;
-    };
-    rec.start();
+      voiceHint.textContent = 'Hands-free paused. Click Hands-Free: OFF to resume.';
+    }
   };
 
   refresh();
@@ -239,8 +324,8 @@ export function createDashboardServer({ onDisableBackground } = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/status') {
-      const ollama = await checkOllamaHealth();
-      sendJson(res, 200, { state: getState(), memory: getMemory(), ollama });
+      const brain = await getActiveBrainInfo();
+      sendJson(res, 200, { state: getState(), memory: getMemory(), brain });
       return;
     }
 
