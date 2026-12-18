@@ -5,6 +5,7 @@ import { getConfig, ROOT_DIR } from '../src/config.js';
 import { processUserMessage } from '../src/brain.js';
 import { createDashboardServer } from '../src/server.js';
 import { getMemory, updateState } from '../src/memory.js';
+import { runTool, TOOL_DEFINITIONS } from '../src/tools.js';
 
 async function runTests() {
   const cfg = getConfig();
@@ -19,6 +20,20 @@ async function runTests() {
 
   const sysRes = await processUserMessage('system status');
   assert.match(sysRes.reply, /CPU threads/i);
+
+  // 1b. Verify internet tools & SSRF guards
+  const toolNames = TOOL_DEFINITIONS.map((t) => t.function.name);
+  assert.ok(toolNames.includes('get_weather'), 'get_weather tool should be registered');
+  assert.ok(toolNames.includes('web_search'), 'web_search tool should be registered');
+  assert.ok(toolNames.includes('fetch_webpage'), 'fetch_webpage tool should be registered');
+
+  const imdsBlock = await runTool('fetch_webpage', { url: 'http://169.254.169.254/latest/meta-data/' });
+  assert.equal(imdsBlock.status, 'error');
+  assert.match(imdsBlock.message, /blocked/i);
+
+  const localBlock = await runTool('fetch_webpage', { url: 'http://127.0.0.1:4777/' });
+  assert.equal(localBlock.status, 'error');
+  assert.match(localBlock.message, /blocked/i);
 
   // 2. Test confirmation-gated email flow
   const emailQueue = await processUserMessage(

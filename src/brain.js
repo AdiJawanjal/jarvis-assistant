@@ -3,10 +3,10 @@ import { appendHistory, getMemory } from './memory.js';
 import { resolvePendingAction, runTool, TOOL_DEFINITIONS } from './tools.js';
 
 const SYSTEM_PROMPT = [
-  'You are Jarvis, a concise, helpful AI assistant.',
+  'You are Jarvis, a concise, helpful AI assistant with live internet access via tools.',
   'Reply naturally and directly in 1-3 short sentences suited for voice conversation.',
-  'Use tools when asked to save notes, list notes, set reminders, inspect system info, or send emails.',
-  'Never invent external actions you did not perform.'
+  'Use get_weather for weather, web_search for current news or facts, fetch_webpage to read a URL, and local tools for notes, reminders, system info, or emails.',
+  'Never invent live facts or external actions you did not perform.'
 ].join(' ');
 
 export async function checkOllamaHealth() {
@@ -52,6 +52,16 @@ async function runRuleFallback(input) {
     });
     return res.message;
   }
+  const weatherMatch = text.match(/weather(?:\s+in|\s+for|\s+at)?\s+([a-zA-Z0-9\s,.-]+)/i);
+  if (weatherMatch && weatherMatch[1].trim()) {
+    const res = await runTool('get_weather', { location: weatherMatch[1].trim() });
+    return res.message;
+  }
+  const searchMatch = text.match(/^(?:search|look up|google)\s+(.+)/i);
+  if (searchMatch) {
+    const res = await runTool('web_search', { query: searchMatch[1].trim() });
+    return res.message;
+  }
   const remindMatch = text.match(/remind me in (\d+)\s*(s|sec|seconds|m|min|minutes)?\s+(?:to\s+)?(.+)/i);
   if (remindMatch) {
     const rawNum = Number.parseInt(remindMatch[1], 10);
@@ -92,7 +102,7 @@ async function runRuleFallback(input) {
     return 'Hello! I am listening and ready. How can I help?';
   }
 
-  return 'I am in offline command mode, so I can check system status, save notes, set reminders, or draft emails. Add a Gemini API key in .env for full AI conversation.';
+  return 'I am in offline command mode, so I can check weather, search the web, check system status, save notes, set reminders, or draft emails. Add a Gemini API key in .env for full AI conversation.';
 }
 
 async function queryGemini(input) {
@@ -108,39 +118,54 @@ async function queryGemini(input) {
     description: t.function.description,
     parameters: t.function.parameters
   }));
-
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents,
-      tools: [{ functionDeclarations }]
-    }),
-    signal: AbortSignal.timeout(30000)
-  });
 
-  if (!res.ok) {
-    const errBody = await res.text().catch(() => '');
-    throw new Error(`Gemini ${res.status}: ${errBody.slice(0, 160)}`);
-  }
+  let fallbackSummary = '';
+  for (let step = 0; step < 3; step++) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents,
+        tools: [{ functionDeclarations }]
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
 
-  const data = await res.json();
-  const parts = data.candidates?.[0]?.content?.parts || [];
-  const toolParts = parts.filter((p) => p.functionCall);
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`Gemini ${res.status}: ${errBody.slice(0, 160)}`);
+    }
 
-  if (toolParts.length > 0) {
-    const results = [];
+    const data = await res.json();
+    const modelContent = data.candidates?.[0]?.content;
+    const parts = modelContent?.parts || [];
+    const toolParts = parts.filter((p) => p.functionCall);
+
+    if (toolParts.length === 0) {
+      const text = parts.map((p) => p.text || '').join('').trim();
+      return text || fallbackSummary || 'Done.';
+    }
+
+    contents.push(modelContent);
+    const responseParts = [];
+    const stepSummaries = [];
     for (const part of toolParts) {
       const out = await runTool(part.functionCall.name, part.functionCall.args || {});
-      results.push(out.message);
+      stepSummaries.push(out.message);
+      responseParts.push({
+        functionResponse: {
+          name: part.functionCall.name,
+          response: { result: out.message, status: out.status }
+        }
+      });
     }
-    return results.join('\n');
+    fallbackSummary = stepSummaries.join('\n');
+    contents.push({ role: 'user', parts: responseParts });
   }
 
-  const text = parts.map((p) => p.text || '').join('').trim();
-  return text || 'Done.';
+  return fallbackSummary || 'Done.';
 }
 
 async function queryOpenAI(input) {
@@ -149,28 +174,34 @@ async function queryOpenAI(input) {
   const recent = mem.history.slice(-10).map((m) => ({ role: m.role, content: m.content }));
   const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...recent, { role: 'user', content: input }];
 
-  const res = await fetch(`${cfg.openaiBaseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${cfg.openaiApiKey}`
-    },
-    body: JSON.stringify({
-      model: cfg.openaiModel,
-      messages,
-      tools: TOOL_DEFINITIONS
-    }),
-    signal: AbortSignal.timeout(30000)
-  });
+  let fallbackSummary = '';
+  for (let step = 0; step < 3; step++) {
+    const res = await fetch(`${cfg.openaiBaseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.openaiApiKey}`
+      },
+      body: JSON.stringify({
+        model: cfg.openaiModel,
+        messages,
+        tools: TOOL_DEFINITIONS
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
 
-  if (!res.ok) {
-    throw new Error(`OpenAI returned ${res.status}`);
-  }
-  const data = await res.json();
-  const msg = data.choices?.[0]?.message || {};
+    if (!res.ok) {
+      throw new Error(`OpenAI returned ${res.status}`);
+    }
+    const data = await res.json();
+    const msg = data.choices?.[0]?.message || {};
 
-  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-    const results = [];
+    if (!Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
+      return msg.content || fallbackSummary || 'Done.';
+    }
+
+    messages.push(msg);
+    const stepSummaries = [];
     for (const call of msg.tool_calls) {
       let args = {};
       try {
@@ -179,12 +210,17 @@ async function queryOpenAI(input) {
         args = {};
       }
       const out = await runTool(call.function?.name, args);
-      results.push(out.message);
+      stepSummaries.push(out.message);
+      messages.push({
+        role: 'tool',
+        tool_call_id: call.id,
+        content: out.message
+      });
     }
-    return results.join('\n');
+    fallbackSummary = stepSummaries.join('\n');
   }
 
-  return msg.content || 'Done.';
+  return fallbackSummary || 'Done.';
 }
 
 async function queryOllama(input) {
